@@ -16,28 +16,16 @@ An MCP server for Snyk group admins. Every change goes through a dry run first.
 
 ## Install
 
-You need a Snyk API token (or a service account key) with admin access to the orgs or group you'll manage, and your region:
+You need a Snyk API token (or service account key) with admin access, and your [region](https://docs.snyk.io/snyk-data-and-governance/regional-hosting-and-data-residency): `us-01` (app.snyk.io, the default), `us-02` (app.us.snyk.io), `eu-01` (app.eu.snyk.io), or `au-01` (app.au.snyk.io).
 
-| Region | Snyk web app | Tenant |
-|--------|--------------|--------|
-| `us-01` (default) | `app.snyk.io` | SNYK-US-01 |
-| `us-02` | `app.us.snyk.io` | SNYK-US-02 |
-| `eu-01` | `app.eu.snyk.io` | SNYK-EU-01 |
-| `au-01` | `app.au.snyk.io` | SNYK-AU-01 |
+### Claude Desktop
 
-See [Snyk regions](https://docs.snyk.io/snyk-data-and-governance/regional-hosting-and-data-residency) if you're not sure which one you're on.
+1. Download the `.mcpb` file from the [latest release](https://github.com/snyk-ps/snyk-admin-mcp/releases/latest) and double-click it.
+2. Enter your token, and your region if it isn't `us-01`.
 
-### Claude Desktop: install the bundle
+### Other MCP clients
 
-1. Download `snyk-admin-mcp-<version>.mcpb` from the [latest release](https://github.com/snyk-ps/snyk-admin-mcp/releases/latest).
-2. Double-click it, or drag it into Claude Desktop, or use **Settings > Extensions > Advanced settings > Install Extension…**.
-3. Enter your Snyk API token, and your region if it isn't `us-01`. Claude Desktop stores the token securely.
-
-Nothing else to install: Claude Desktop includes Node.js. To update, install the newer bundle the same way.
-
-### Other MCP clients: run from GitHub with npx
-
-Needs Node.js 22+ and git. Add this to your client's MCP config (Claude Code, Cursor, Windsurf, …):
+Needs Node.js 22+ and git. Add to your client's MCP config:
 
 ```json
 {
@@ -51,35 +39,16 @@ Needs Node.js 22+ and git. Add this to your client's MCP config (Claude Code, Cu
 }
 ```
 
-- To pin a release, use `github:snyk-ps/snyk-admin-mcp#vX.Y.Z`.
-- The first start downloads and builds the server, which can take a minute. Run `npx -y github:snyk-ps/snyk-admin-mcp --version` once in a terminal first, so your client doesn't time out waiting.
-- Some clients use a different shape; VS Code, for example, uses a `servers` key with `"type": "stdio"`. On Windows, some clients need `"command": "cmd"` with `"args": ["/c", "npx", "-y", "github:snyk-ps/snyk-admin-mcp"]`.
+- Add `#vX.Y.Z` to pin a release. The first start builds the server; run `npx -y github:snyk-ps/snyk-admin-mcp --version` once beforehand so your client doesn't time out.
+- Config shapes vary: VS Code uses a `servers` key, and on Windows you may need `"command": "cmd"` with `"/c", "npx"` at the start of `args`.
 
 ### From source
 
-Needs Node.js 22+.
-
 ```bash
-git clone https://github.com/snyk-ps/snyk-admin-mcp.git
-cd snyk-admin-mcp
-npm install    # also builds dist/
+git clone https://github.com/snyk-ps/snyk-admin-mcp.git && cd snyk-admin-mcp && npm install
 ```
 
-Set `SNYK_API_TOKEN` (or `SNYK_TOKEN`) and `SNYK_API_REGION` in your MCP client's config, or in a `.env` file in the project root (it's gitignored), and point the client at the built server:
-
-```json
-{
-  "mcpServers": {
-    "snyk-admin": {
-      "command": "node",
-      "args": ["/ABSOLUTE/PATH/TO/snyk-admin-mcp/dist/index.js"],
-      "env": { "SNYK_API_TOKEN": "your-token", "SNYK_API_REGION": "us-01" }
-    }
-  }
-}
-```
-
-To build the Claude Desktop bundle, run `npm run bundle`. It writes `build/snyk-admin-mcp-<version>.mcpb`, ready to attach to a release.
+Use the config above with `"command": "node"` and `"args": ["/path/to/snyk-admin-mcp/dist/index.js"]`, or put the variables in a `.env` file in the project root. `npm run bundle` builds the Claude Desktop bundle.
 
 ## Changes: dry run, then apply
 
