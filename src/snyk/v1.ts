@@ -41,7 +41,12 @@ export async function getOrgSettings(config: SnykApiConfig, orgId: string): Prom
   return res.json() as Promise<Record<string, unknown>>;
 }
 
-/** PUT org settings (V1). Only requestAccess is editable in V1. */
+/**
+ * PUT org settings (V1): `requestAccess.enabled` and the `ignores` settings (reasonRequired,
+ * disregardFilesystemIgnores, autoApproveIgnores, approvalWorkflowEnabled), all live-checked as
+ * saved. Fields left out of `ignores` keep their values, but always send `requestAccess`: Snyk
+ * switches Requesting Access on when a PUT leaves it out.
+ */
 export async function updateOrgSettings(
   config: SnykApiConfig,
   orgId: string,

@@ -268,9 +268,34 @@ export function planIacCopy(
   return { apply: own };
 }
 
+/** `{a: {b: 1}}` → `{"a.b": 1}`, one level deep: the shape of V1 org and notification settings. */
+export function flattenSettings(o: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(o ?? {}).flatMap(([k, v]) =>
+      v !== null && typeof v === "object" && !Array.isArray(v) ? Object.entries(v).map(([sub, x]) => [`${k}.${sub}`, x]) : [[k, v]]
+    )
+  );
+}
+
+/** The V1 org settings in the words of the org's Settings → General page; `values` is [false, true]. */
+const V1_ORG_SETTINGS: Record<string, { label: string; values?: [string, string] }> = {
+  "requestAccess.enabled": { label: "Requesting Access" },
+  "ignores.disregardFilesystemIgnores": { label: "Ignore sources", values: ["Snyk app, API, CLI and .snyk file", "Snyk app and API only"] },
+  "ignores.reasonRequired": { label: "Reason required for ignores" },
+  "ignores.approvalWorkflowEnabled": { label: "Ignore approval workflow" },
+  "ignores.autoApproveIgnores": { label: "Auto-approve ignores" },
+};
+
+function describeV1Setting(key: string, v: unknown): string {
+  if (v === undefined) return "unknown";
+  const values = V1_ORG_SETTINGS[key]?.values;
+  if (typeof v === "boolean") return values ? values[v ? 1 : 0] : v ? "on" : "off";
+  return JSON.stringify(v);
+}
+
 export const copyOrgSettings = defineTool({
   name: "snyk_copy_org_settings",
-  description: "Copy organization settings from a source org to a target org: V1 org settings (e.g. requestAccess) and default notification settings via Snyk's V1 API, plus SAST settings (whether Snyk Code is on), Open Source language settings, Secrets settings, and IaC settings (the custom rules bundle, or inheriting it from the group), all via the REST API; Secrets settings is Early Access/beta. Always run with dry_run=true first to get a plan and approval_token, then run with dry_run=false and approval_token to apply.",
+  description: "Copy organization settings from a source org to a target org: V1 org settings (Requesting Access, and the ignore settings: whether ignores from the Snyk CLI and .snyk files count, reason required, approval workflow, auto-approve) and default notification settings via Snyk's V1 API, plus SAST settings (whether Snyk Code is on), Open Source language settings, Secrets settings, and IaC settings (the custom rules bundle, or inheriting it from the group), all via the REST API; Secrets settings is Early Access/beta. Always run with dry_run=true first to get a plan and approval_token, then run with dry_run=false and approval_token to apply.",
   schema: CopySettingsArgsSchema,
   annotations: DESTRUCTIVE,
   handler: async (parsed, config) => {
@@ -286,7 +311,7 @@ export const copyOrgSettings = defineTool({
       secrets_settings_to_apply: rest.SecretsSettingsResource | null;
       secrets_settings_unavailable?: string;
       /** The target's current on/off states, for the dry run's before → after lines (null = couldn't read). */
-      target_current: { sast_enabled: boolean | null; secrets_enabled: boolean | null; notification_settings: v1.NotificationSettings | null; iac_custom_rules: rest.IacCustomRules | null };
+      target_current: { org_settings: Record<string, unknown> | null; sast_enabled: boolean | null; secrets_enabled: boolean | null; notification_settings: v1.NotificationSettings | null; iac_custom_rules: rest.IacCustomRules | null };
       /** The source org's default notification settings (V1); null when they couldn't be read. */
       notification_settings_to_apply: v1.NotificationSettings | null;
       notification_settings_unavailable?: string;
@@ -306,8 +331,9 @@ export const copyOrgSettings = defineTool({
         // The target's current state is read only to show what changes (e.g. Secrets on → off);
         // a read failure just leaves that line as "unknown".
         const soft = <T,>(p: Promise<T>) => p.then((v) => v, () => null);
-        const [settings_to_apply, sast_settings_to_apply, languageSettings, secrets, targetSast, targetSecrets, notifications, targetNotifications, sourceIac, targetIac] = await Promise.all([
+        const [settings_to_apply, targetOrgSettings, sast_settings_to_apply, languageSettings, secrets, targetSast, targetSecrets, notifications, targetNotifications, sourceIac, targetIac] = await Promise.all([
           v1.getOrgSettings(config, safeSourceOrgId),
+          soft(v1.getOrgSettings(config, safeTargetOrgId)),
           rest.getSastSettings(config, safeSourceOrgId),
           rest.getLanguageSettings(config, safeSourceOrgId),
           // Secrets settings is a beta endpoint, and an org without Snyk Secrets can answer it
@@ -351,6 +377,7 @@ export const copyOrgSettings = defineTool({
           secrets_settings_to_apply: secrets.resource,
           ...(secrets.error !== undefined ? { secrets_settings_unavailable: secrets.error } : {}),
           target_current: {
+            org_settings: targetOrgSettings,
             sast_enabled: typeof targetSast?.attributes.sast_enabled === "boolean" ? targetSast.attributes.sast_enabled : null,
             secrets_enabled: typeof targetSecrets?.attributes.secrets_enabled === "boolean" ? targetSecrets.attributes.secrets_enabled : null,
             notification_settings: targetNotifications,
@@ -385,16 +412,25 @@ export const copyOrgSettings = defineTool({
           const line = `- ${label}: ${onOff(from)} → ${onOff(to)}${from === to ? " (no change)" : ""}`;
           return from === true && to === false ? `${line} — this turns ${label} OFF in ${targetLabel}` : line;
         };
+        // V1 org settings: one line per setting that differs, e.g. Ignore sources: Snyk app, API, CLI and .snyk file → Snyk app and API only.
+        const v1From = flattenSettings(data.target_current.org_settings);
+        const v1To = flattenSettings(data.settings_to_apply);
+        const v1Diffs = Object.keys(v1To).filter((k) => JSON.stringify(v1From[k]) !== JSON.stringify(v1To[k]));
+        const v1Lines = v1Diffs.length
+          ? v1Diffs.map((k) => `- ${V1_ORG_SETTINGS[k]?.label ?? k}: ${describeV1Setting(k, v1From[k])} → ${describeV1Setting(k, v1To[k])}`)
+          : ["- Requesting Access and ignore settings: (no change)"];
+        const ignoreSourcesWarning = v1Diffs.includes("ignores.disregardFilesystemIgnores") && v1To["ignores.disregardFilesystemIgnores"] === true
+          ? `\n\nWarning: after this copy, ${targetLabel} counts only ignores made in the Snyk app or API. Issues ignored with the Snyk CLI or a .snyk file in a repository show as open again (Snyk Code isn't affected).`
+          : "";
         const changes = [
+          ...v1Lines,
           change("Snyk Code (SAST)", data.target_current.sast_enabled, data.sast_settings_to_apply.attributes.sast_enabled),
           data.secrets_settings_to_apply ? change("Snyk Secrets", data.target_current.secrets_enabled, data.secrets_settings_to_apply.attributes.secrets_enabled) : null,
         ].filter(Boolean);
         // Notification settings: one line per setting that differs, e.g. new-issues-remediations.issueSeverity "all" → "high".
         if (data.notification_settings_to_apply) {
-          const flat = (o: v1.NotificationSettings | null) =>
-            Object.fromEntries(Object.entries(o ?? {}).flatMap(([k, v]) => Object.entries(v ?? {}).map(([sub, x]) => [`${k}.${sub}`, x])));
-          const from = flat(data.target_current.notification_settings);
-          const to = flat(data.notification_settings_to_apply);
+          const from = flattenSettings(data.target_current.notification_settings);
+          const to = flattenSettings(data.notification_settings_to_apply);
           const diffs = Object.keys({ ...from, ...to }).filter((k) => JSON.stringify(from[k]) !== JSON.stringify(to[k]));
           changes.push(
             data.target_current.notification_settings === null
@@ -420,7 +456,7 @@ export const copyOrgSettings = defineTool({
           ? ""
           : `\n\nNotification settings will NOT be copied: they couldn't be read from the source org. Error: ${data.notification_settings_unavailable}`;
         const iacSummary = data.iac_custom_rules_to_apply ? " + IaC custom rules" : "";
-        return `Dry run – copy settings from ${sourceLabel} to ${targetLabel} (V1 org settings + SAST settings + ${languageSummary}${emptyNote}${secretsSummary}${notificationsSummary}${iacSummary}).${changeBlock}${secretsWarning}${notificationsWarning}\n\nPlan:\n${JSON.stringify(data, null, 2)}\n\nNote: only requestAccess and similar editable fields are copied from V1 org settings; SAST, Open Source language, Secrets, and IaC settings are copied via the REST API (Secrets settings is Early Access/beta).`;
+        return `Dry run – copy settings from ${sourceLabel} to ${targetLabel} (V1 org settings + SAST settings + ${languageSummary}${emptyNote}${secretsSummary}${notificationsSummary}${iacSummary}).${changeBlock}${ignoreSourcesWarning}${secretsWarning}${notificationsWarning}\n\nPlan:\n${JSON.stringify(data, null, 2)}\n\nNote: V1 org settings are Requesting Access and the ignore settings (settings_to_apply); SAST, Open Source language, Secrets, and IaC settings are copied via the REST API (Secrets settings is Early Access/beta).`;
       },
       apply: async (data) => {
         const safeTargetOrgId = sanitizePathSegment(data.target_org_id, "target_org_id");
@@ -437,9 +473,15 @@ export const copyOrgSettings = defineTool({
           }
         };
 
-        await record("org settings (V1)", () =>
-          v1.updateOrgSettings(config, safeTargetOrgId, data.settings_to_apply)
-        );
+        // Read the response back: a V1 PUT can answer 200 without saving everything it was sent.
+        await record("org settings (V1)", async () => {
+          const sent = flattenSettings(data.settings_to_apply);
+          const saved = flattenSettings(await v1.updateOrgSettings(config, safeTargetOrgId, data.settings_to_apply));
+          const notSaved = Object.keys(sent).filter((k) => JSON.stringify(saved[k]) !== JSON.stringify(sent[k]));
+          if (notSaved.length) {
+            throw new Error(`Snyk accepted the update but didn't save ${notSaved.map((k) => `${k} (sent ${JSON.stringify(sent[k])}, now ${JSON.stringify(saved[k])})`).join(", ")}`);
+          }
+        });
         await record("SAST settings", () =>
           rest.updateSastSettings(config, safeTargetOrgId, data.sast_settings_to_apply)
         );
