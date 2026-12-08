@@ -109,8 +109,17 @@ Early Access. Org or group scope; repositories, images, SBOMs.
 
 | Tool | What it does |
 |------|--------------|
-| `snyk_copy_org_settings` ✎ | Copy Requesting Access, ignore, notification, SAST, Open Source language, Secrets, and IaC settings to another org. |
+| `snyk_compare_org_settings` | Compare orgs with a baseline org and show which settings differ, with the IDs of the orgs that differ. |
+| `snyk_copy_org_settings` ✎ | Copy Requesting Access, ignore, notification, SAST, Open Source language, Secrets, and IaC settings to another org, or to up to 25 orgs at once. |
 | `snyk_create_organization` ✎ | Create an org, optionally copying settings from a template org. |
+| `snyk_list_org_settings` | List the Requesting Access and ignore settings of many orgs or a whole group, grouped by identical settings. |
+| `snyk_update_org_settings` ✎ | Set Requesting Access and the ignore settings, such as ignore sources, in up to 100 orgs. |
+
+- `snyk_list_org_settings` and `snyk_update_org_settings` cover the settings on an org's Settings → General page: Requesting Access, and the ignore settings (ignore sources, reason required, approval workflow, auto-approve). With ignore sources set to `app_and_api_only`, only ignores made in the Snyk app or API count: issues ignored with the Snyk CLI or a `.snyk` file show as open again (Snyk Code isn't affected). The dry run warns about this.
+- Snyk's API switches Requesting Access on when a settings update leaves it out. So `snyk_update_org_settings` reads each org's Requesting Access again just before writing and sends it back unchanged, unless you're setting it. After writing, it checks Snyk saved every value.
+- `snyk_list_org_settings` reads up to 100 org IDs, or up to 500 orgs of a group.
+- `snyk_compare_org_settings` compares the areas `snyk_copy_org_settings` copies: Requesting Access and ignore settings, Snyk Code and Snyk Secrets on or off, notification settings, IaC custom rules, and Open Source language settings. Pass `areas` to compare fewer. It takes up to 100 org IDs, or a group's orgs 100 per call (with `starting_after` for the next 100). It lists each setting that differs, the baseline's value, and which orgs have which value, then ends with the IDs of every org that differs, ready to pass to `snyk_copy_org_settings` as `target_org_ids`.
+- With `target_org_ids`, `snyk_copy_org_settings` reads the source once, then plans and applies each target separately, with one dry run, one approval, and one confirmation prompt for all of them. The dry run starts with the warnings (a product turning off, CLI and `.snyk` ignores no longer counting), then lists only what changes in each org. If some orgs fail, the result names them and shows their steps.
 
 - The `snyk_copy_org_settings` dry run shows the target's Snyk Code and Snyk Secrets state before and after, and warns if the copy would turn either one off. It also lists each notification setting that would change (the org's default alerts, such as the severity that triggers new-issue emails).
 - The copy includes the org's V1 settings from Settings → General: Requesting Access, and the ignore settings (ignore sources, reason required, approval workflow, auto-approve). The dry run lists each one that would change. If the target would count only ignores made in the Snyk app or API, it warns that issues ignored with the Snyk CLI or a `.snyk` file show as open again there (Snyk Code isn't affected). After applying, the tool checks Snyk saved every value it sent.

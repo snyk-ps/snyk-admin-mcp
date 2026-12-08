@@ -16,6 +16,7 @@ import { addProjectTags, listProjectSettings, moveProjects, removeProjectTags, u
 import { listAppInstalls, listBrokerConnections, listServiceAccounts } from "./security.js";
 import { listInvites, listMembers, listUserAccess } from "./members.js";
 import { listIntegrationSettings, updateIntegrationSettings } from "./integrations.js";
+import { compareOrgSettings, listOrgSettings, updateOrgSettings } from "./orgSettings.js";
 import { copyIgnorePolicies, listIgnorePolicies } from "./policies.js";
 import { searchAuditLogs } from "./audit.js";
 import { getAsset, listAssetProjects, listRelatedAssets, searchAssets, updateAssets } from "./assets.js";
@@ -24,6 +25,7 @@ import { createCollection, listCollectionProjects, listCollections, updateCollec
 
 export const TOOLS: readonly Tool[] = [
   copyOrgSettings,
+  updateOrgSettings,
   cloneIntegration,
   updateIntegrationSettings,
   addProjectTags,
@@ -32,6 +34,8 @@ export const TOOLS: readonly Tool[] = [
   updateProjects,
   createOrganization,
   listOrgs,
+  listOrgSettings,
+  compareOrgSettings,
   listIntegrations,
   listIntegrationSettings,
   listProjects,

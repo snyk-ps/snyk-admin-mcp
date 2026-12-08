@@ -107,6 +107,12 @@ export async function getDefaultGroupId(config: SnykApiConfig): Promise<string |
 const ORG_NAME_TTL_MS = 60_000;
 const orgNameCache = new Map<string, { name: string | null; at: number }>();
 
+/** Cache the names a list of orgs already carries, so labelling each one needs no extra request. */
+export function rememberOrgNames(orgs: ListOrgsResponse["data"]): void {
+  const at = Date.now();
+  for (const o of orgs) if (o.attributes?.name) orgNameCache.set(o.id.toLowerCase(), { name: o.attributes.name, at });
+}
+
 /**
  * Get org display name by org ID (REST API). GET /orgs/{org_id}.
  * Returns null when the org isn't visible to the token so callers can fall back to
