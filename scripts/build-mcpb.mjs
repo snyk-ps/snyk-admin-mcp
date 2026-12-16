@@ -24,8 +24,11 @@ for (const f of ["dist", "LICENSE", "README.md", "TOOLS.md", "package.json", "pa
   cpSync(path.join(root, f), path.join(stage, f), { recursive: true });
 }
 
-/** The first sentence of a tool description, for the install screen's tool list. */
-const firstSentence = (s) => (s.match(/^.*?[.!?](?=\s+[A-Z(]|$)/s)?.[0] ?? s).trim();
+/**
+ * The first sentence of a tool description, for the install screen's tool list. "e.g." and
+ * "i.e." don't end a sentence, even before a capital ("e.g. Group Admin", "e.g. SNYK-JS-…").
+ */
+const firstSentence = (s) => (s.match(/^.*?(?<!\b(?:e\.g|i\.e))[.!?](?=\s+[A-Z(]|$)/s)?.[0] ?? s).trim();
 const manifest = JSON.parse(readFileSync(path.join(root, "manifest.json"), "utf8"));
 manifest.version = pkg.version;
 const { listTools } = await import(pathToFileURL(path.join(root, "dist", "tools", "index.js")).href);
