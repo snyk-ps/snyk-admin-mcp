@@ -70,6 +70,23 @@ Org scope.
 - Org names come from each org, since Snyk's membership list gives the org's slug instead.
 - Read-only. This server doesn't wrap the endpoints that add, change, or remove memberships.
 
+## [Ignores (v1)](https://docs.snyk.io/developer-tools/snyk-api/reference/ignores-v1)
+
+Open Source ignores, stored per project. Org scope.
+
+| Tool | What it does |
+|------|--------------|
+| `snyk_create_open_source_ignores` ✎ | Ignore Open Source issues in named projects: project and issue pairs, or one issue in several projects. Only adds ignores. |
+| `snyk_list_open_source_ignores` | List the ignores on up to 25 projects: type, expiry, who made each and when, where, the reason, and the batch it came from. |
+| `snyk_undo_ignore_batch` ✎ | Undo a batch of ignores this server made, Open Source or Snyk Code: only the ones its token made that nobody has changed since. |
+
+- `snyk_create_open_source_ignores` only adds. It never replaces or removes an ignore, and it skips issues that are already ignored, including by a `.snyk` file or a security policy. The dry run checks that each issue is open in its project. Up to 50 ignores in up to 25 projects per call. It refuses Snyk Code, container, and IaC projects.
+- Both create tools require `ignore_type`, a `reason` (at least 10 characters), and either `expires`, at most 365 days ahead, or `permanent: true` (not-vulnerable or wont-fix only). They're labelled destructive because ignores hide findings.
+- `until_fix_available` (on by default for temporary-ignore) means the ignore applies only while no upgrade or patch exists. If one already does, the dry run says so: the ignore won't take effect until the fix is applied.
+- Each Open Source ignore covers all dependency paths, is made as the token's user or service account (the dry run names it), and has `[via snyk-admin-mcp, batch os-…]` at the end of its reason. The result gives the batch ID and the project IDs to undo it.
+- Undo is for one batch. It removes an Open Source issue's ignore only when that ignore is the only one on the issue, came from the batch, and was made by the same identity: Snyk's delete takes no ignore ID and removes every ignore on the issue. It removes Snyk Code policies one by one, skipping any that someone edited. Everything it won't remove is listed with the reason. Pass `issue_ids` or `policy_ids` to undo part of a batch.
+- `snyk_list_open_source_ignores` doesn't show ignores from `.snyk` files or security policies. For Snyk Code ignores, use `snyk_list_ignore_policies`.
+
 ## [Integrations (v1)](https://docs.snyk.io/developer-tools/snyk-api/reference/integrations-v1)
 
 | Tool | What it does |
@@ -104,6 +121,15 @@ Early Access. Org or group scope; repositories, images, SBOMs.
 
 - An org whose invites can't be read is listed separately; the others are still checked.
 - Read-only. This server doesn't wrap the endpoints that send or revoke invites.
+
+## [Issues](https://docs.snyk.io/developer-tools/snyk-api/reference/issues)
+
+| Tool | What it does |
+|------|--------------|
+| `snyk_list_issues` | List an org's or a project's issues: severity, title, package or file and line, whether a fix is available, and the ID to pass when ignoring each one. |
+
+- The ID to ignore is the Snyk ID for Open Source issues (`SNYK-JS-QS-10019`, or `snyk:lic:npm:…` for a license issue), and the repository-level finding ID for Snyk Code.
+- Its "ignored" flag can lag: an issue ignored a moment ago may still show as not ignored. `snyk_list_open_source_ignores` and `snyk_list_ignore_policies` show ignores straight away.
 
 ## [Organizations (v1)](https://docs.snyk.io/developer-tools/snyk-api/reference/organizations-v1)
 
@@ -142,10 +168,12 @@ Snyk Code consistent ignores. Org scope; the org needs "Ignores across the repos
 | Tool | What it does |
 |------|--------------|
 | `snyk_copy_ignore_policies` ✎ | Copy an org's ignore policies to another org, all in effect or chosen ones. |
+| `snyk_create_code_ignores` ✎ | Ignore Snyk Code findings across their repository, one policy per finding. Only adds policies. |
 | `snyk_list_ignore_policies` | List an org's ignore policies: type, expiry, review state, the finding each ignores, who and why. |
 
 - Each policy ignores one Snyk Code finding across a repository, matched by the finding's repository-level ID, so a copy only hides that finding where the target org scans the same repository.
 - The copy skips rejected and expired policies, pending ones unless `include_pending`, and findings the target org already has an active or pending policy for (an expired or rejected one there doesn't count). With `include_pending`, the dry run warns that those policies may take effect in the target straight away. It's labelled destructive because ignores hide findings.
+- `snyk_create_code_ignores` checks that each finding is an open Snyk Code issue in the org and skips findings that already have a policy in effect or pending. It has the same required fields and limits as `snyk_create_open_source_ignores`, and each policy's name starts with `snyk-admin-mcp code-…:` so `snyk_undo_ignore_batch` can find it.
 - Copied policies are created as the API token's user; the target org's ignore approval settings may put them in review. Retest the target's Snyk Code projects for them to show.
 
 ## [Projects (v1)](https://docs.snyk.io/developer-tools/snyk-api/reference/projects-v1)
