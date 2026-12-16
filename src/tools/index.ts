@@ -18,6 +18,7 @@ import { listInvites, listMembers, listUserAccess } from "./members.js";
 import { listIntegrationSettings, updateIntegrationSettings } from "./integrations.js";
 import { compareOrgSettings, listOrgSettings, updateOrgSettings } from "./orgSettings.js";
 import { copyIgnorePolicies, listIgnorePolicies } from "./policies.js";
+import { createCodeIgnores, createOpenSourceIgnores, listIssues, listOpenSourceIgnores, undoIgnoreBatch } from "./ignores.js";
 import { searchAuditLogs } from "./audit.js";
 import { getAsset, listAssetProjects, listRelatedAssets, searchAssets, updateAssets } from "./assets.js";
 import { getInventoryAssetCounts, listInventoryAssets, listInventoryFields, updateInventoryAssets } from "./inventory.js";
@@ -48,6 +49,11 @@ export const TOOLS: readonly Tool[] = [
   listBrokerConnections,
   listIgnorePolicies,
   copyIgnorePolicies,
+  listIssues,
+  listOpenSourceIgnores,
+  createOpenSourceIgnores,
+  createCodeIgnores,
+  undoIgnoreBatch,
   searchAuditLogs,
   searchAssets,
   getAsset,
