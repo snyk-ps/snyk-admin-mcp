@@ -113,15 +113,28 @@ function issueLine(i: ign.IssueResource): string {
   return `[${a.effective_severity_level ?? "?"}] ${a.title ?? "(no title)"}${where ? ` — ${where}` : ""}`;
 }
 
-/** Org ignore settings that change how new ignores behave. Read softly: a failure only drops the note. */
-async function orgIgnoreSettingsNote(config: SnykApiConfig, orgId: string): Promise<string> {
+/**
+ * Org ignore settings that change how new ignores behave. Read softly: a failure only drops the note.
+ * Verified live 2026-12-16 with the approval workflow on and auto-approve off: a new Snyk Code policy
+ * starts as review "pending", while a V1 Open Source ignore is saved straight away with no review state.
+ */
+async function orgIgnoreSettingsNote(config: SnykApiConfig, orgId: string, kind: BatchKind): Promise<string> {
   try {
-    const settings = (await v1.getOrgSettings(config, orgId)) as { ignores?: { approvalWorkflowEnabled?: boolean; reasonRequired?: boolean } };
+    const settings = (await v1.getOrgSettings(config, orgId)) as { ignores?: { approvalWorkflowEnabled?: boolean; autoApproveIgnores?: boolean; reasonRequired?: boolean } };
     const s = settings.ignores ?? {};
     const notes: string[] = [];
-    if (s.approvalWorkflowEnabled) notes.push("This org has the ignore approval workflow on, so these ignores may wait for approval before they take effect.");
+    // Snyk's approval workflow covers Snyk Code and Snyk Secrets, not Open Source, so in an org that
+    // uses it, Open Source ignores skipping approval is worth a warning of its own, not a settings note.
+    const warning = s.approvalWorkflowEnabled && kind === "os"
+      ? "\n\nWarning: this org uses the ignore approval workflow, but Snyk's workflow covers Snyk Code and Snyk Secrets, not Open Source. These Open Source ignores take effect straight away, without approval."
+      : "";
+    if (s.approvalWorkflowEnabled && kind === "code") {
+      notes.push(s.autoApproveIgnores
+        ? "This org has the ignore approval workflow on, with auto-approve, so these policies may be approved straight away."
+        : "This org has the ignore approval workflow on, so these policies start as pending review and take effect once someone approves them.");
+    }
     if (s.reasonRequired) notes.push("This org requires a reason for every ignore (one is given).");
-    return notes.length ? `\n\nOrg settings: ${notes.join(" ")}` : "";
+    return `${warning}${notes.length ? `\n\nOrg settings: ${notes.join(" ")}` : ""}`;
   } catch {
     return "";
   }
@@ -367,7 +380,7 @@ export const createOpenSourceIgnores = defineTool({
         if (missing.length) {
           throw new Error(`${missing.length} issue(s) aren't open Open Source issues in the project given: ${missing.map((m) => `${m.issue_id} in ${m.project_id}`).join(", ")}. Use snyk_list_issues with project_id to find the IDs. Nothing was planned.`);
         }
-        const [self, settings_note] = await Promise.all([ign.getSelf(config), orgIgnoreSettingsNote(config, a.org_id)]);
+        const [self, settings_note] = await Promise.all([ign.getSelf(config), orgIgnoreSettingsNote(config, a.org_id, "os")]);
         const batch_id = newBatchId("os");
         const create: OsCreateItem[] = [];
         const skipped: Skipped[] = [];
@@ -518,7 +531,7 @@ export const createCodeIgnores = defineTool({
         }
         const now = Date.now();
         const covered = new Map(policies.filter((p) => policyInEffect(p, now)).map((p) => [findingOf(p)?.toLowerCase(), p]));
-        const [self, settings_note] = await Promise.all([ign.getSelf(config), orgIgnoreSettingsNote(config, a.org_id)]);
+        const [self, settings_note] = await Promise.all([ign.getSelf(config), orgIgnoreSettingsNote(config, a.org_id, "code")]);
         const projectIds = [...new Set(issues.map((i) => i.relationships?.scan_item?.data?.id).filter((id): id is string => !!id))];
         const { found } = await rest.findProjectsByIds(config, a.org_id, projectIds.filter((id) => findingIds.some((f) => byFinding.get(f)!.some((i) => i.relationships?.scan_item?.data?.id === id))));
         const batch_id = newBatchId("code");
@@ -583,7 +596,7 @@ export const createCodeIgnores = defineTool({
               const review = s.review ? `; review ${s.review}` : "";
               return diffs.length
                 ? { ...base, policy_id: created.id, status: "failed", detail: `created, but saved with different values: ${diffs.join(", ")}` }
-                : { ...base, policy_id: created.id, status: "created", detail: `policy ${created.id}${review}` };
+                : { ...base, policy_id: created.id, status: "created", review: s.review, detail: `policy ${created.id}${review}` };
             } catch (err) {
               return { ...base, status: "failed", detail: errMessage(err) };
             }
@@ -593,7 +606,8 @@ export const createCodeIgnores = defineTool({
         const where = await formatOrgId(config, data.org_id);
         const created = countBy(results, "created");
         const failed = countBy(results, "failed");
-        const summary = `Created ${created} of ${data.create.length} Snyk Code ignore polic${data.create.length === 1 ? "y" : "ies"} in ${where} (batch ${data.batch_id})${failed ? `; ${failed} failed` : ""}${countBy(results, "skipped") ? `; ${countBy(results, "skipped")} skipped` : ""}. Retest the affected projects for the ignores to show.`;
+        const pending = results.filter((r) => r.status === "created" && r.review === "pending").length;
+        const summary = `Created ${created} of ${data.create.length} Snyk Code ignore polic${data.create.length === 1 ? "y" : "ies"} in ${where} (batch ${data.batch_id})${failed ? `; ${failed} failed` : ""}${countBy(results, "skipped") ? `; ${countBy(results, "skipped")} skipped` : ""}.${pending ? ` ${pending === created ? (pending === 1 ? "It is" : "All are") : `${pending} ${pending === 1 ? "is" : "are"}`} pending review and ${pending === 1 ? "takes" : "take"} effect once someone approves ${pending === 1 ? "it" : "them"}.` : ""} Retest the affected projects for the ignores to show.`;
         const stopNote = stopped ? `\n\nStopped after ${STOP_AFTER_SAME_FAILURES} failures in a row with the same error; ${countBy(results, "not_attempted")} weren't attempted. Error: ${stopped}` : "";
         const undo = created ? `\n\nTo undo: snyk_undo_ignore_batch with org_id and batch_id "${data.batch_id}".` : "";
         return `${summary}${stopNote}${undo}\n\nResults:\n${JSON.stringify({ batch_id: data.batch_id, results }, null, 2)}`;
