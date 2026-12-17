@@ -1,6 +1,6 @@
 {
   "name": "snyk-admin-mcp",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "description": "MCP server for Snyk group admins: copy org settings, clone integrations, create orgs, tag, classify, and move projects, label assets, manage collections and ignores, list members and service accounts, and search audit logs",
   "type": "module",
   "main": "dist/index.js",
