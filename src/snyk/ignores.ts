@@ -115,6 +115,46 @@ export async function listAllIssues(config: SnykApiConfig, orgId: string, opts: 
   throw new Error(`More than ${MAX_ISSUE_PAGES * 100} matching issues; stopped rather than work from a partial list.`);
 }
 
+/** How many pages of open Snyk Code issues a finding lookup reads at most: 200 pages of 100. */
+const MAX_FINDING_LOOKUP_PAGES = 200;
+
+/**
+ * The open Snyk Code issues for these repository-level finding IDs (lowercase). Across a whole
+ * org it reads pages of 100 only until every finding has been seen, so a large org isn't read in
+ * full; `complete` is then false, and other projects with the same finding may be missing from the
+ * result. With projectIds, each of those projects is read in full instead.
+ */
+export async function findCodeIssues(
+  config: SnykApiConfig,
+  orgId: string,
+  findingIds: string[],
+  projectIds?: string[]
+): Promise<{ byFinding: Map<string, IssueResource[]>; complete: boolean }> {
+  const want = new Set(findingIds);
+  const byFinding = new Map<string, IssueResource[]>();
+  const scopes: { project_id?: string }[] = projectIds?.length ? projectIds.map((project_id) => ({ project_id })) : [{}];
+  let pages = 0;
+  for (const scope of scopes) {
+    let cursor: string | undefined;
+    for (;;) {
+      if (pages >= MAX_FINDING_LOOKUP_PAGES) {
+        throw new Error(`Read ${MAX_FINDING_LOOKUP_PAGES * 100} open Snyk Code issues without finding ${want.size - byFinding.size} of these findings. Pass project_ids with the projects they're in, so only those are read. Nothing was planned.`);
+      }
+      const res = await listIssues(config, orgId, { ...scope, type: "code", statuses: ["open"], limit: 100, starting_after: cursor });
+      pages++;
+      for (const i of res.data ?? []) {
+        const f = i.attributes.key_asset?.toLowerCase();
+        if (f && want.has(f)) byFinding.set(f, [...(byFinding.get(f) ?? []), i]);
+      }
+      const next = cursorFromLink(res.links?.next, "starting_after");
+      if (!next) break;
+      if (!projectIds?.length && byFinding.size === want.size) return { byFinding, complete: false };
+      cursor = next;
+    }
+  }
+  return { byFinding, complete: true };
+}
+
 // ---------------------------------------------------------------------------
 // Open Source project ignores (V1 Ignores API).
 // Docs: https://docs.snyk.io/developer-tools/snyk-api/reference/ignores-v1

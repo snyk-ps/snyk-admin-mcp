@@ -15,7 +15,7 @@
  *   and (Open Source) that are the only ignore on their issue, since Snyk's V1 delete removes every
  *   ignore on an issue at once.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import * as rest from "../snyk/rest.js";
 import * as v1 from "../snyk/v1.js";
@@ -24,6 +24,7 @@ import type { SnykApiConfig } from "../snyk/types.js";
 import { runMutationTool, type ToolResult } from "../mutation.js";
 import { DESTRUCTIVE, READ_ONLY, defineTool } from "./types.js";
 import { formatOrgId, nextPageHint, pageCursors, pageLimitStep10, requireProjectsInOrg } from "./format.js";
+import { renamedArgs } from "./guards.js";
 
 // --- Limits and markers ---
 
@@ -48,8 +49,22 @@ export function newBatchId(kind: BatchKind, now = new Date()): string {
 }
 /** Appended to every Open Source ignore's reason. */
 export const osReasonMarker = (batchId: string) => `[via snyk-admin-mcp, batch ${batchId}]`;
-/** The start of every Snyk Code ignore policy's name. */
-export const codeNamePrefix = (batchId: string) => `snyk-admin-mcp ${batchId}: `;
+/** The start of every Snyk Code ignore's name: the batch, then (from 2.2.2) a fingerprint of what it was made with. */
+export const codeNamePrefix = (batchId: string, fingerprint?: string) => `snyk-admin-mcp ${batchId}${fingerprint ? ` #${fingerprint}` : ""}: `;
+/** A batch's name prefix, with or without a fingerprint (ignores made by 2.2.0 and 2.2.1 have none); group 1 is the fingerprint. */
+const codeNamePattern = (batchId: string) => new RegExp(`^snyk-admin-mcp ${batchId}(?: #([0-9a-f]{8}))?: `);
+
+/**
+ * A short hash of what a Snyk Code ignore was made with: ignore type, reason, expiry, and finding.
+ * It goes in the ignore's name, so undo can tell one nobody has edited from one someone changed,
+ * whatever its review state: approving or rejecting an ignore changes none of these.
+ */
+export function codeIgnoreFingerprint(f: { ignore_type?: string; reason?: string; expires?: string; finding?: string }): string {
+  const at = f.expires ? Date.parse(f.expires) : Number.NaN;
+  const expires = f.expires ? (Number.isNaN(at) ? f.expires : new Date(at).toISOString()) : null;
+  const canonical = JSON.stringify([f.ignore_type ?? null, (f.reason ?? "").trim(), expires, (f.finding ?? "").toLowerCase()]);
+  return createHash("sha256").update(canonical).digest("hex").slice(0, 8);
+}
 
 const errorResult = (text: string): ToolResult => ({ content: [{ type: "text", text }], isError: true });
 const RFC3339 = z.iso.datetime({ offset: true });
@@ -130,8 +145,8 @@ async function orgIgnoreSettingsNote(config: SnykApiConfig, orgId: string, kind:
       : "";
     if (s.approvalWorkflowEnabled && kind === "code") {
       notes.push(s.autoApproveIgnores
-        ? "This org has the ignore approval workflow on, with auto-approve, so these policies may be approved straight away."
-        : "This org has the ignore approval workflow on, so these policies start as pending review and take effect once someone approves them.");
+        ? "This org has the ignore approval workflow on, with auto-approve, so these ignores may be approved straight away."
+        : "This org has the ignore approval workflow on, so these ignores start as pending review and take effect once someone approves them.");
     }
     if (s.reasonRequired) notes.push("This org requires a reason for every ignore (one is given).");
     return `${warning}${notes.length ? `\n\nOrg settings: ${notes.join(" ")}` : ""}`;
@@ -255,7 +270,7 @@ const ListOsIgnoresArgsSchema = z.object({
 
 export const listOpenSourceIgnores = defineTool({
   name: "snyk_list_open_source_ignores",
-  description: "List the Open Source ignores stored on up to 25 projects: issue ID, ignore type, expiry (or never, or until a fix is available), who made it and when, where (web, API, CLI), the reason, and the snyk-admin-mcp batch it came from, if any. Filter to one batch, to permanent ignores, or to ones expiring soon. Doesn't include ignores from .snyk files or security policies. For Snyk Code ignores use snyk_list_ignore_policies. Read-only.",
+  description: "List the Open Source ignores stored on up to 25 projects: issue ID, ignore type, expiry (or never, or until a fix is available), who made it and when, where (web, API, CLI), the reason, and the snyk-admin-mcp batch it came from, if any. Filter to one batch, to permanent ignores, or to ones expiring soon. Doesn't include ignores from .snyk files or security policies. For Snyk Code ignores use snyk_list_code_ignores. Read-only.",
   schema: ListOsIgnoresArgsSchema,
   annotations: READ_ONLY,
   handler: async (a, config) => {
@@ -331,7 +346,7 @@ function describeExistingIgnore(rule: ign.V1IgnoreRule): string {
 
 export const createOpenSourceIgnores = defineTool({
   name: "snyk_create_open_source_ignores",
-  description: `Ignore Open Source issues (vulnerabilities and licenses) in named projects: pass ignores (project and issue pairs), or issue_id with project_ids to ignore one issue in several projects. Up to ${MAX_IGNORES_PER_CALL} ignores in up to ${MAX_PROJECTS_PER_CALL} projects per call. Only adds ignores: issues already ignored are skipped, and existing ignores are never changed. Each issue must be open in its project (find IDs with snyk_list_issues). Requires ignore_type, a reason, and expires (at most ${MAX_EXPIRY_DAYS} days ahead) or permanent: true. Each ignore covers all dependency paths, and its reason gets a batch marker so snyk_undo_ignore_batch can undo the batch. Not for Snyk Code, container, or IaC projects. Use dry_run=true first, then dry_run=false with approval_token to apply.`,
+  description: `Ignore Open Source issues (vulnerabilities and licenses) in named projects: pass ignores (project and issue pairs), or issue_id with project_ids to ignore one issue in several projects. Up to ${MAX_IGNORES_PER_CALL} ignores in up to ${MAX_PROJECTS_PER_CALL} projects per call. Only adds ignores: issues already ignored are skipped, and existing ignores are never changed. Each issue must be open in its project (find IDs with snyk_list_issues). Requires ignore_type, a reason, and expires (at most ${MAX_EXPIRY_DAYS} days ahead) or permanent: true. A temporary-ignore applies only while no fix is available unless until_fix_available is false; when an issue already has a fix, the dry run asks you to set until_fix_available yourself, because by default that ignore wouldn't take effect. Each ignore covers all dependency paths, and its reason gets a batch marker so snyk_undo_ignore_batch can undo the batch. Not for Snyk Code, container, or IaC projects. Use dry_run=true first, then dry_run=false with approval_token to apply.`,
   schema: CreateOsIgnoresArgsSchema,
   annotations: DESTRUCTIVE,
   handler: async (a, config) => {
@@ -391,6 +406,13 @@ export const createOpenSourceIgnores = defineTool({
           if (existing.length) skipped.push({ project_id: p.project_id, id: p.issue_id, why: describeExistingIgnore(existing[0].rule) });
           else if (issue.attributes.ignored) skipped.push({ project_id: p.project_id, id: p.issue_id, why: "already ignored by a .snyk file or a security policy" });
           else create.push({ project_id: p.project_id, project_name: projects.get(p.project_id)!.attributes?.name ?? "(project)", issue_id: p.issue_id, line: issueLine(issue), fixable_now: isFixableNow(issue) });
+        }
+        // By default a temporary-ignore applies only while no fix is available, so on an issue that
+        // already has one it would be created and never take effect. Make that choice explicit.
+        const fixableNow = create.filter((c) => c.fixable_now);
+        if (untilFix && a.until_fix_available === undefined && fixableNow.length) {
+          const one = fixableNow.length === 1;
+          throw new Error(`${fixableNow.length} of these issues already ${one ? "has" : "have"} a fix available: ${fixableNow.map((c) => `${c.issue_id} in ${c.project_name}`).join(", ")}. By default a temporary-ignore applies only while no fix is available, so the ignore wouldn't take effect on ${one ? "it" : "them"}. Pass until_fix_available: false to ignore ${one ? "it" : "them"} until the expiry date anyway, or leave ${one ? "it" : "them"} out and apply the fix. Nothing was planned.`);
         }
         const ignore: ign.V1NewIgnore = {
           ignorePath: "*",
@@ -470,6 +492,12 @@ const CreateCodeIgnoresArgsSchema = z.object({
     .min(1)
     .max(MAX_IGNORES_PER_CALL)
     .describe(`Repository-level finding IDs to ignore (the "finding ID to ignore" from snyk_list_issues), up to ${MAX_IGNORES_PER_CALL}`),
+  project_ids: z
+    .array(z.string().min(1))
+    .min(1)
+    .max(MAX_PROJECTS_PER_CALL)
+    .optional()
+    .describe(`Look for the findings only in these Snyk Code projects (up to ${MAX_PROJECTS_PER_CALL}). Faster in a large org; the ignores still apply across each repository`),
   ignore_type: z.enum(rest.IGNORE_TYPES).describe("not-vulnerable, wont-fix, or temporary-ignore"),
   reason: ignoreReasonSchema,
   ...expirySchema,
@@ -478,22 +506,22 @@ const CreateCodeIgnoresArgsSchema = z.object({
 });
 
 type CodeCreateItem = { finding_id: string; line: string; projects: string[]; content: rest.IgnorePolicyContent };
-type CodeCreatePlan = { org_id: string; batch_id: string; identity: string; create: CodeCreateItem[]; skipped: Skipped[]; settings_note: string };
+type CodeCreatePlan = { org_id: string; batch_id: string; identity: string; create: CodeCreateItem[]; projects_complete: boolean; skipped: Skipped[]; settings_note: string };
 
 const findingOf = (p: rest.IgnorePolicy) => p.attributes.conditions_group?.conditions?.[0]?.value;
-const policyInEffect = (p: rest.IgnorePolicy, now: number) => {
+const ignoreInEffect = (p: rest.IgnorePolicy, now: number) => {
   const e = p.attributes.action?.data?.expires;
   return p.attributes.review !== "rejected" && !(e && Date.parse(e) <= now);
 };
 
-/** Every ignore policy in the org; a 403 means consistent ignores aren't on, which is said plainly. */
-async function policiesOrExplain(config: SnykApiConfig, orgId: string): Promise<rest.IgnorePolicy[]> {
+/** Every Snyk Code ignore in the org; a 403 means consistent ignores aren't on, which is said plainly. */
+async function codeIgnoresOrExplain(config: SnykApiConfig, orgId: string): Promise<rest.IgnorePolicy[]> {
   try {
     return await rest.listAllIgnorePolicies(config, orgId);
   } catch (err) {
     if (/ 403 /.test(errMessage(err))) {
       const where = await formatOrgId(config, orgId);
-      throw new Error(`Snyk Code consistent ignores ("Ignores across the repository for Snyk Code") aren't turned on in ${where}, or this token can't manage ignore policies there. Nothing was planned.`);
+      throw new Error(`Snyk Code consistent ignores ("Ignores across the repository for Snyk Code") aren't turned on in ${where}, or this token can't manage Snyk Code ignores there. Nothing was planned.`);
     }
     throw err;
   }
@@ -501,52 +529,53 @@ async function policiesOrExplain(config: SnykApiConfig, orgId: string): Promise<
 
 export const createCodeIgnores = defineTool({
   name: "snyk_create_code_ignores",
-  description: `Ignore Snyk Code findings across their repository (every branch, the CLI, IDEs, and PR checks) by creating consistent-ignore policies, one per finding, up to ${MAX_IGNORES_PER_CALL} per call. Only adds: findings that already have a policy in effect or pending are skipped, and existing policies are never changed. Each finding must be an open Snyk Code issue in the org (find finding IDs with snyk_list_issues, type code). Requires ignore_type, a reason, and expires (at most ${MAX_EXPIRY_DAYS} days ahead) or permanent: true. Each policy's name starts with a batch marker so snyk_undo_ignore_batch can undo the batch. The org needs Snyk Code consistent ignores turned on. Use dry_run=true first, then dry_run=false with approval_token to apply.`,
+  description: `Ignore Snyk Code findings across their repository (every branch, the CLI, IDEs, and PR checks) with consistent ignores, one per finding, up to ${MAX_IGNORES_PER_CALL} per call. Only adds: findings that already have an ignore in effect or pending are skipped, and existing ignores are never changed. Each finding must be an open Snyk Code issue in the org (find finding IDs with snyk_list_issues, type code); in a large org, pass project_ids to look only in those projects. Requires ignore_type, a reason, and expires (at most ${MAX_EXPIRY_DAYS} days ahead) or permanent: true. Each ignore's name starts with a batch marker and a fingerprint of what it was made with, so snyk_undo_ignore_batch can undo the batch and tell whether anyone edited an ignore since. The org needs Snyk Code consistent ignores turned on. Use dry_run=true first, then dry_run=false with approval_token to apply.`,
   schema: CreateCodeIgnoresArgsSchema,
   annotations: DESTRUCTIVE,
   handler: async (a, config) => {
     const expiry = expiryError(a.ignore_type, a.expires, a.permanent);
     if (expiry) return errorResult(expiry);
     const findingIds = [...new Set(a.finding_ids.map((f) => f.trim().toLowerCase()))].sort();
+    const projectIds = a.project_ids ? [...new Set(a.project_ids.map((p) => p.trim().toLowerCase()))].sort() : null;
 
     return await runMutationTool<CodeCreatePlan>({
       action: "create_code_ignores",
       toolName: "snyk_create_code_ignores",
       dryRun: a.dry_run,
       approvalToken: a.approval_token,
-      bindingArgs: { org_id: a.org_id, finding_ids: findingIds, ignore_type: a.ignore_type, reason: a.reason, expires: a.expires ?? null, permanent: a.permanent ?? false },
+      bindingArgs: { org_id: a.org_id, finding_ids: findingIds, project_ids: projectIds, ignore_type: a.ignore_type, reason: a.reason, expires: a.expires ?? null, permanent: a.permanent ?? false },
       buildPlanData: async () => {
-        const [policies, issues] = await Promise.all([
-          policiesOrExplain(config, a.org_id),
-          ign.listAllIssues(config, a.org_id, { type: "code", statuses: ["open"] }),
+        if (projectIds) await requireProjectsInOrg(config, a.org_id, projectIds);
+        const [existingIgnores, lookup] = await Promise.all([
+          codeIgnoresOrExplain(config, a.org_id),
+          ign.findCodeIssues(config, a.org_id, findingIds, projectIds ?? undefined),
         ]);
-        const byFinding = new Map<string, ign.IssueResource[]>();
-        for (const i of issues) {
-          const f = i.attributes.key_asset?.toLowerCase();
-          if (f) byFinding.set(f, [...(byFinding.get(f) ?? []), i]);
-        }
+        const { byFinding, complete } = lookup;
         const missing = findingIds.filter((f) => !byFinding.has(f));
         if (missing.length) {
-          throw new Error(`${missing.length} finding ID(s) aren't open Snyk Code issues in this org: ${missing.join(", ")}. Use snyk_list_issues with type code to find them. Nothing was planned.`);
+          const where = projectIds ? "those projects" : "this org";
+          throw new Error(`${missing.length} finding ID(s) aren't open Snyk Code issues in ${where}: ${missing.join(", ")}. Use snyk_list_issues with type code to find them. Nothing was planned.`);
         }
         const now = Date.now();
-        const covered = new Map(policies.filter((p) => policyInEffect(p, now)).map((p) => [findingOf(p)?.toLowerCase(), p]));
+        const covered = new Map(existingIgnores.filter((p) => ignoreInEffect(p, now)).map((p) => [findingOf(p)?.toLowerCase(), p]));
         const [self, settings_note] = await Promise.all([ign.getSelf(config), orgIgnoreSettingsNote(config, a.org_id, "code")]);
-        const projectIds = [...new Set(issues.map((i) => i.relationships?.scan_item?.data?.id).filter((id): id is string => !!id))];
-        const { found } = await rest.findProjectsByIds(config, a.org_id, projectIds.filter((id) => findingIds.some((f) => byFinding.get(f)!.some((i) => i.relationships?.scan_item?.data?.id === id))));
+        const seenIn = [...new Set([...byFinding.values()].flat().map((i) => i.relationships?.scan_item?.data?.id).filter((id): id is string => !!id))];
+        const { found } = seenIn.length ? await rest.findProjectsByIds(config, a.org_id, seenIn) : { found: new Map<string, rest.ProjectResource>() };
         const batch_id = newBatchId("code");
+        const expires = a.expires ? new Date(a.expires).toISOString() : undefined;
         const create: CodeCreateItem[] = [];
         const skipped: Skipped[] = [];
         for (const f of findingIds) {
           const existing = covered.get(f);
           if (existing) {
-            skipped.push({ id: f, why: `already has an ignore policy (${existing.attributes.name}${existing.attributes.review === "pending" ? ", pending review" : ""})` });
+            skipped.push({ id: f, why: `already has a Snyk Code ignore (${existing.attributes.name}${existing.attributes.review === "pending" ? ", pending review" : ""})` });
             continue;
           }
           const instances = byFinding.get(f)!;
           const first = instances[0];
           const where = issueLocation(first);
-          const name = `${codeNamePrefix(batch_id)}${first.attributes.title ?? "Snyk Code finding"}${where ? ` in ${where}` : ""}`.slice(0, 255);
+          const fingerprint = codeIgnoreFingerprint({ ignore_type: a.ignore_type, reason: a.reason, expires, finding: f });
+          const name = `${codeNamePrefix(batch_id, fingerprint)}${first.attributes.title ?? "Snyk Code finding"}${where ? ` in ${where}` : ""}`.slice(0, 255);
           const projects = [...new Set(instances.map((i) => i.relationships?.scan_item?.data?.id).filter((id): id is string => !!id))].map((id) => found.get(id.toLowerCase())?.attributes?.name ?? id);
           create.push({
             finding_id: f,
@@ -555,48 +584,51 @@ export const createCodeIgnores = defineTool({
             content: {
               name,
               action_type: "ignore",
-              action: { data: { ignore_type: a.ignore_type, reason: a.reason, ...(a.expires ? { expires: new Date(a.expires).toISOString() } : {}) } },
+              action: { data: { ignore_type: a.ignore_type, reason: a.reason, ...(expires ? { expires } : {}) } },
               conditions_group: { logical_operator: "and", conditions: [{ field: "snyk/asset/finding/v1", operator: "includes", value: f }] },
             },
           });
         }
-        return { org_id: a.org_id, batch_id, identity: identityLabel(self), create, skipped, settings_note };
+        return { org_id: a.org_id, batch_id, identity: identityLabel(self), create, projects_complete: complete, skipped, settings_note };
       },
       describeDryRun: async (data) => {
         const where = await formatOrgId(config, data.org_id);
         const first = data.create[0]?.content.action.data;
-        const head = data.create.length
-          ? `Dry run – will create ${data.create.length} Snyk Code ignore polic${data.create.length === 1 ? "y" : "ies"} in ${where}, as ${data.identity}. Batch ${data.batch_id}. Each ignores its finding across the whole repository: every branch, the CLI, IDEs, and PR checks. One request each; not atomic.`
-          : `Dry run – nothing to ignore in ${where}: every finding given already has an ignore policy.`;
+        const n = data.create.length;
+        const head = n
+          ? `Dry run – will create ${n} Snyk Code ignore${n === 1 ? "" : "s"} in ${where}, as ${data.identity}. Batch ${data.batch_id}. Each ignores its finding across the whole repository: every branch, the CLI, IDEs, and PR checks. One request each; not atomic.`
+          : `Dry run – nothing to ignore in ${where}: every finding given already has a Snyk Code ignore.`;
         const how = first ? `Ignore type ${first.ignore_type}; ${expiryText(first.expires)}.\nReason: "${first.reason}"` : "";
-        const lines = data.create.map((c) => `- ${c.line} (finding ${c.finding_id}); seen in ${c.projects.join(", ")}\n  Policy name: "${c.content.name}"`);
+        const seen = data.projects_complete ? "seen in" : "seen in at least";
+        const lines = data.create.map((c) => `- ${c.line} (finding ${c.finding_id}); ${seen} ${c.projects.join(", ")}\n  Name: "${c.content.name}"`);
         const skipped = data.skipped.length ? `\n\nSkipped (${data.skipped.length}):\n${data.skipped.map((s) => `- ${s.id}: ${s.why}`).join("\n")}` : "";
-        const undo = data.create.length ? `\n\nTo undo later: snyk_undo_ignore_batch with org_id and batch_id "${data.batch_id}". The ignored findings disappear from projects after their next test.` : "";
+        const undo = n ? `\n\nTo undo later: snyk_undo_ignore_batch with org_id and batch_id "${data.batch_id}". The ignored findings disappear from projects after their next test.` : "";
         const plan = { org_id: data.org_id, batch_id: data.batch_id, finding_ids: data.create.map((c) => c.finding_id) };
         return `${head}${how ? `\n\n${how}` : ""}${lines.length ? `\n\n${lines.join("\n")}` : ""}${data.settings_note}${skipped}${undo}\n\nPlan:\n${JSON.stringify(plan, null, 2)}`;
       },
       apply: async (data) => {
         const now = Date.now();
-        const current = new Map((await rest.listAllIgnorePolicies(config, data.org_id)).filter((p) => policyInEffect(p, now)).map((p) => [findingOf(p)?.toLowerCase(), p]));
+        const current = new Map((await rest.listAllIgnorePolicies(config, data.org_id)).filter((p) => ignoreInEffect(p, now)).map((p) => [findingOf(p)?.toLowerCase(), p]));
         const { results, stopped } = await applyInTurn(
           data.create,
           async (c) => {
             const base = { finding_id: c.finding_id };
             try {
               const existing = current.get(c.finding_id);
-              if (existing) return { ...base, status: "skipped", detail: `got an ignore policy since the dry run (${existing.attributes.name})` };
+              if (existing) return { ...base, status: "skipped", detail: `got a Snyk Code ignore since the dry run (${existing.attributes.name})` };
               const created = await rest.createIgnorePolicy(config, data.org_id, c.content);
               const saved = (await ign.getIgnorePolicy(config, data.org_id, created.id)) ?? created;
               const s = saved.attributes;
               const diffs: string[] = [];
               if (s.name !== c.content.name) diffs.push(`name "${s.name}"`);
               if (s.action?.data?.ignore_type !== c.content.action.data.ignore_type) diffs.push(`type ${s.action?.data?.ignore_type}`);
+              if ((s.action?.data?.reason ?? "").trim() !== (c.content.action.data.reason ?? "").trim()) diffs.push("reason");
               if ((s.action?.data?.expires ? Date.parse(s.action.data.expires) : null) !== (c.content.action.data.expires ? Date.parse(c.content.action.data.expires) : null)) diffs.push(`expiry ${s.action?.data?.expires ?? "none"}`);
               if (findingOf(saved)?.toLowerCase() !== c.finding_id) diffs.push(`finding ${findingOf(saved)}`);
               const review = s.review ? `; review ${s.review}` : "";
               return diffs.length
-                ? { ...base, policy_id: created.id, status: "failed", detail: `created, but saved with different values: ${diffs.join(", ")}` }
-                : { ...base, policy_id: created.id, status: "created", review: s.review, detail: `policy ${created.id}${review}` };
+                ? { ...base, ignore_id: created.id, status: "failed", detail: `created, but saved with different values: ${diffs.join(", ")}` }
+                : { ...base, ignore_id: created.id, status: "created", review: s.review, detail: `ignore ${created.id}${review}` };
             } catch (err) {
               return { ...base, status: "failed", detail: errMessage(err) };
             }
@@ -607,7 +639,8 @@ export const createCodeIgnores = defineTool({
         const created = countBy(results, "created");
         const failed = countBy(results, "failed");
         const pending = results.filter((r) => r.status === "created" && r.review === "pending").length;
-        const summary = `Created ${created} of ${data.create.length} Snyk Code ignore polic${data.create.length === 1 ? "y" : "ies"} in ${where} (batch ${data.batch_id})${failed ? `; ${failed} failed` : ""}${countBy(results, "skipped") ? `; ${countBy(results, "skipped")} skipped` : ""}.${pending ? ` ${pending === created ? (pending === 1 ? "It is" : "All are") : `${pending} ${pending === 1 ? "is" : "are"}`} pending review and ${pending === 1 ? "takes" : "take"} effect once someone approves ${pending === 1 ? "it" : "them"}.` : ""} Retest the affected projects for the ignores to show.`;
+        const n = data.create.length;
+        const summary = `Created ${created} of ${n} Snyk Code ignore${n === 1 ? "" : "s"} in ${where} (batch ${data.batch_id})${failed ? `; ${failed} failed` : ""}${countBy(results, "skipped") ? `; ${countBy(results, "skipped")} skipped` : ""}.${pending ? ` ${pending === created ? (pending === 1 ? "It is" : "All are") : `${pending} ${pending === 1 ? "is" : "are"}`} pending review and ${pending === 1 ? "takes" : "take"} effect once someone approves ${pending === 1 ? "it" : "them"}.` : ""} Retest the affected projects for the ignores to show.`;
         const stopNote = stopped ? `\n\nStopped after ${STOP_AFTER_SAME_FAILURES} failures in a row with the same error; ${countBy(results, "not_attempted")} weren't attempted. Error: ${stopped}` : "";
         const undo = created ? `\n\nTo undo: snyk_undo_ignore_batch with org_id and batch_id "${data.batch_id}".` : "";
         return `${summary}${stopNote}${undo}\n\nResults:\n${JSON.stringify({ batch_id: data.batch_id, results }, null, 2)}`;
@@ -618,19 +651,21 @@ export const createCodeIgnores = defineTool({
 
 // --- snyk_undo_ignore_batch ---
 
-const UndoBatchArgsSchema = z.object({
+// Strict: policy_ids (renamed in 2.2.2) must fail, not be dropped and widen the undo to the whole batch.
+const UndoBatchArgsSchema = z.strictObject({
   org_id: z.string().describe("Organization ID the batch was created in"),
   batch_id: z.string().regex(BATCH_ID_PATTERN, "batch_id looks like os-20261216-7f3a9c or code-20261216-7f3a9c").describe("From the create tool's result"),
   project_ids: z.array(z.string().min(1)).min(1).max(MAX_PROJECTS_PER_CALL).optional().describe("Open Source batches: the projects from the create result. Required for os- batches"),
   issue_ids: z.array(z.string().min(1)).min(1).max(MAX_IGNORES_PER_CALL).optional().describe("Open Source batches: undo only these issues"),
-  policy_ids: z.array(z.string().min(1)).min(1).max(MAX_IGNORES_PER_CALL).optional().describe("Snyk Code batches: undo only these policies"),
+  ignore_ids: z.array(z.string().min(1)).min(1).max(MAX_IGNORES_PER_CALL).optional().describe("Snyk Code batches: undo only these ignores (their IDs from the create result or snyk_list_code_ignores)"),
+  include_reviewed: z.boolean().optional().describe("Snyk Code batches made before 2.2.2, whose ignores have no fingerprint: also remove ignores approved or rejected since they were made, though they can't be checked for edits"),
   dry_run: z.boolean().default(true),
   approval_token: z.string().optional(),
-});
+}, renamedArgs({ policy_ids: "ignore_ids" }, "2.2.2"));
 
 type OsRemoval = { project_id: string; project_name: string; issue_id: string; created?: string; summary: string };
-type CodeRemoval = { policy_id: string; name: string; finding?: string; review?: string; created_at?: string };
-type UndoPlan = { org_id: string; batch_id: string; kind: BatchKind; self_id: string; os: OsRemoval[]; code: CodeRemoval[]; skipped: Skipped[] };
+type CodeRemoval = { ignore_id: string; name: string; finding?: string; review?: string; created_at?: string };
+type UndoPlan = { org_id: string; batch_id: string; kind: BatchKind; self_id: string; include_reviewed: boolean; os: OsRemoval[]; code: CodeRemoval[]; skipped: Skipped[] };
 
 /** Why an Open Source issue's ignores can't be undone safely, or null when they can. */
 export function osUndoBlocker(rules: { path: string; rule: ign.V1IgnoreRule }[], marker: string, selfId: string): string | null {
@@ -643,44 +678,62 @@ export function osUndoBlocker(rules: { path: string; rule: ign.V1IgnoreRule }[],
   return null;
 }
 
-/** Why a Snyk Code policy can't be undone safely, or null when it can. */
-export function codeUndoBlocker(p: rest.IgnorePolicy, prefix: string, selfId: string, events: ign.PolicyEvent[] | null): string | null {
+/**
+ * Why a Snyk Code ignore can't be undone safely, or null when it can. An ignore made from 2.2.2 on
+ * carries a fingerprint of its type, reason, expiry, and finding in its name, so an edit is caught
+ * exactly and a review (approve, reject) doesn't count as one. Older ignores have no fingerprint:
+ * for those a changed updated_at counts as an edit unless the review history explains it, and one
+ * that was approved or rejected is removed only with includeReviewed, since an edit can't be ruled out.
+ */
+export function codeUndoBlocker(p: rest.IgnorePolicy, batchId: string, selfId: string, events: ign.PolicyEvent[] | null, includeReviewed = false): string | null {
   const a = p.attributes;
-  if (!a.name?.startsWith(prefix)) return "its name no longer has this batch's marker";
+  const marker = a.name?.match(codeNamePattern(batchId));
+  if (!marker) return "its name no longer has this batch's marker";
   if (a.created_by?.id !== selfId) return `made by ${a.created_by?.name ?? "someone else"}, not this token's identity`;
   if ((a.conditions_group?.conditions?.length ?? 0) !== 1) return "its conditions have changed";
-  // Both signals count. The event history (Early Access) came back empty even for a policy just
-  // created (verified live 2026-12-16), so it can't be trusted alone: a changed updated_at is an
-  // edit unless the history shows a review action (approve, reject, ...) that explains it.
+  const fingerprint = marker[1];
+  if (fingerprint) {
+    const now = codeIgnoreFingerprint({ ignore_type: a.action?.data?.ignore_type, reason: a.action?.data?.reason, expires: a.action?.data?.expires, finding: findingOf(p) });
+    return now === fingerprint ? null : "its ignore type, reason, expiry, or finding changed since it was made; remove it in the Snyk UI if it should still go";
+  }
+  // No fingerprint (made by 2.2.0 or 2.2.1). The review history (Early Access) records create,
+  // approve, and edit events with what changed (verified live 2026-12-16; Snyk also refuses to change
+  // an approved ignore's reason), but it has come back empty before. So a changed updated_at is an
+  // edit unless the history shows a review, or the review state does and includeReviewed accepts that.
+  if (events?.some((e) => e.type === "edit")) return "edited since it was made; remove it in the Snyk UI if it should still go";
   const touched = !!(a.created_at && a.updated_at && Date.parse(a.updated_at) - Date.parse(a.created_at) > EDIT_SLACK_MS);
-  const reviewed = !!events?.some((e) => e.type && e.type !== "edit" && e.type !== "create");
-  const edited = !!events?.some((e) => e.type === "edit") || (touched && !reviewed);
-  if (edited) return "edited since it was created; remove it in the Snyk UI if it should still go";
-  return null;
+  if (!touched || events?.some((e) => e.type && e.type !== "edit" && e.type !== "create")) return null;
+  if (a.review === "approved" || a.review === "rejected") {
+    return includeReviewed
+      ? null
+      : `${a.review} since it was made, before ignores carried a fingerprint, so an edit can't be ruled out. Pass include_reviewed: true to remove it anyway`;
+  }
+  return "edited since it was made; remove it in the Snyk UI if it should still go";
 }
 
 export const undoIgnoreBatch = defineTool({
   name: "snyk_undo_ignore_batch",
-  description: "Undo a batch of ignores made by snyk_create_open_source_ignores or snyk_create_code_ignores, using the batch_id from its result. Removes only ignores from that batch that this token's identity made and that nobody has changed since. For Open Source (os- batches, pass the project_ids from the create result), it removes an issue's ignore only when it's the only ignore on that issue, because Snyk's delete removes every ignore on an issue at once. Can't remove any other ignore. Pass issue_ids or policy_ids to undo part of a batch. The issues show as open again (Snyk Code after the next test). Use dry_run=true first, then dry_run=false with approval_token to apply.",
+  description: "Undo a batch of ignores made by snyk_create_open_source_ignores or snyk_create_code_ignores, using the batch_id from its result. Removes only ignores from that batch that this token's identity made and that nobody has changed since. For Open Source (os- batches, pass the project_ids from the create result), it removes an issue's ignore only when it's the only ignore on that issue, because Snyk's delete removes every ignore on an issue at once. For Snyk Code, a fingerprint in each ignore's name shows whether it was edited; approving or rejecting it doesn't count. Can't remove any other ignore. Pass issue_ids or ignore_ids to undo part of a batch. The issues show as open again (Snyk Code after the next test). Use dry_run=true first, then dry_run=false with approval_token to apply.",
   schema: UndoBatchArgsSchema,
   annotations: DESTRUCTIVE,
   handler: async (a, config) => {
     const kind: BatchKind = a.batch_id.startsWith("os-") ? "os" : "code";
     if (kind === "os" && !a.project_ids) return errorResult("An os- batch needs project_ids: the projects listed in the create tool's result.");
-    if (kind === "os" && a.policy_ids) return errorResult("policy_ids is for code- batches; for an os- batch use issue_ids.");
-    if (kind === "code" && (a.project_ids || a.issue_ids)) return errorResult("A code- batch takes no project_ids or issue_ids; use policy_ids to undo part of it.");
+    if (kind === "os" && (a.ignore_ids || a.include_reviewed !== undefined)) return errorResult("ignore_ids and include_reviewed are for code- batches; for an os- batch use issue_ids.");
+    if (kind === "code" && (a.project_ids || a.issue_ids)) return errorResult("A code- batch takes no project_ids or issue_ids; use ignore_ids to undo part of it.");
     const projectIds = a.project_ids ? [...new Set(a.project_ids.map((p) => p.toLowerCase()))].sort() : [];
     const issueFilter = a.issue_ids ? [...new Set(a.issue_ids.map((i) => i.trim()))].sort() : null;
-    const policyFilter = a.policy_ids ? [...new Set(a.policy_ids.map((p) => p.toLowerCase()))].sort() : null;
+    const ignoreFilter = a.ignore_ids ? [...new Set(a.ignore_ids.map((p) => p.toLowerCase()))].sort() : null;
+    const includeReviewed = a.include_reviewed ?? false;
     const marker = osReasonMarker(a.batch_id);
-    const prefix = codeNamePrefix(a.batch_id);
+    const namePattern = codeNamePattern(a.batch_id);
 
     return await runMutationTool<UndoPlan>({
       action: "undo_ignore_batch",
       toolName: "snyk_undo_ignore_batch",
       dryRun: a.dry_run,
       approvalToken: a.approval_token,
-      bindingArgs: { org_id: a.org_id, batch_id: a.batch_id, project_ids: projectIds, issue_ids: issueFilter, policy_ids: policyFilter },
+      bindingArgs: { org_id: a.org_id, batch_id: a.batch_id, project_ids: projectIds, issue_ids: issueFilter, ignore_ids: ignoreFilter, include_reviewed: includeReviewed },
       buildPlanData: async () => {
         const self = await ign.getSelf(config);
         const os: OsRemoval[] = [];
@@ -708,21 +761,21 @@ export const undoIgnoreBatch = defineTool({
           const notInBatch = (issueFilter ?? []).filter((i) => !inBatch.has(i));
           if (notInBatch.length) throw new Error(`Not ignored by batch ${a.batch_id} in those projects: ${notInBatch.join(", ")}. Nothing was planned.`);
         } else {
-          const ours = (await rest.listAllIgnorePolicies(config, a.org_id)).filter((p) => p.attributes.name?.startsWith(prefix));
-          if (policyFilter) {
+          const ours = (await rest.listAllIgnorePolicies(config, a.org_id)).filter((p) => namePattern.test(p.attributes.name ?? ""));
+          if (ignoreFilter) {
             const ids = new Set(ours.map((p) => p.id.toLowerCase()));
-            const notInBatch = policyFilter.filter((id) => !ids.has(id));
-            if (notInBatch.length) throw new Error(`Not policies from batch ${a.batch_id}: ${notInBatch.join(", ")}. Nothing was planned.`);
+            const notInBatch = ignoreFilter.filter((id) => !ids.has(id));
+            if (notInBatch.length) throw new Error(`Not Snyk Code ignores from batch ${a.batch_id}: ${notInBatch.join(", ")}. Nothing was planned.`);
           }
           for (const p of ours) {
-            if (policyFilter && !policyFilter.includes(p.id.toLowerCase())) continue;
+            if (ignoreFilter && !ignoreFilter.includes(p.id.toLowerCase())) continue;
             const events = await ign.listIgnorePolicyEvents(config, a.org_id, p.id);
-            const blocker = codeUndoBlocker(p, prefix, self.id, events);
+            const blocker = codeUndoBlocker(p, a.batch_id, self.id, events, includeReviewed);
             if (blocker) skipped.push({ id: p.id, why: `${p.attributes.name}: ${blocker}` });
-            else code.push({ policy_id: p.id, name: p.attributes.name, finding: findingOf(p), review: p.attributes.review, created_at: p.attributes.created_at });
+            else code.push({ ignore_id: p.id, name: p.attributes.name, finding: findingOf(p), review: p.attributes.review, created_at: p.attributes.created_at });
           }
         }
-        return { org_id: a.org_id, batch_id: a.batch_id, kind, self_id: self.id, os, code, skipped };
+        return { org_id: a.org_id, batch_id: a.batch_id, kind, self_id: self.id, include_reviewed: includeReviewed, os, code, skipped };
       },
       describeDryRun: async (data) => {
         const where = await formatOrgId(config, data.org_id);
@@ -735,16 +788,15 @@ export const undoIgnoreBatch = defineTool({
             const items = data.os.filter((o) => o.project_id === pid);
             return `${items[0].project_name} (${pid}):\n${items.map((o) => `- ${o.issue_id}: ${o.summary}`).join("\n")}`;
           })
-          : data.code.map((c) => `- ${c.name} (policy ${c.policy_id}); finding ${c.finding ?? "?"}${c.review ? `; review ${c.review}` : ""}`);
+          : data.code.map((c) => `- ${c.name} (ignore ${c.ignore_id}); finding ${c.finding ?? "?"}${c.review ? `; review ${c.review}` : ""}`);
         const skipped = data.skipped.length ? `\n\nNot removed (${data.skipped.length}):\n${data.skipped.map((s) => `- ${s.id}${s.project_id ? ` in ${s.project_id}` : ""}: ${s.why}`).join("\n")}` : "";
         const plan = data.kind === "os"
           ? { org_id: data.org_id, batch_id: data.batch_id, remove: data.os.map((o) => ({ project_id: o.project_id, issue_id: o.issue_id })) }
-          : { org_id: data.org_id, batch_id: data.batch_id, remove_policy_ids: data.code.map((c) => c.policy_id) };
+          : { org_id: data.org_id, batch_id: data.batch_id, remove_ignore_ids: data.code.map((c) => c.ignore_id) };
         return `${head}${lines.length ? `\n\n${lines.join(data.kind === "os" ? "\n\n" : "\n")}` : ""}${skipped}\n\nPlan:\n${JSON.stringify(plan, null, 2)}`;
       },
       apply: async (data) => {
         const marker = osReasonMarker(data.batch_id);
-        const prefix = codeNamePrefix(data.batch_id);
         const where = await formatOrgId(config, data.org_id);
         if (data.kind === "os") {
           const { results, stopped } = await applyInTurn(
@@ -772,21 +824,21 @@ export const undoIgnoreBatch = defineTool({
         const { results, stopped } = await applyInTurn(
           data.code,
           async (c) => {
-            const base = { policy_id: c.policy_id };
+            const base = { ignore_id: c.ignore_id };
             try {
-              const p = await ign.getIgnorePolicy(config, data.org_id, c.policy_id);
+              const p = await ign.getIgnorePolicy(config, data.org_id, c.ignore_id);
               if (!p) return { ...base, status: "already_removed" };
-              const events = await ign.listIgnorePolicyEvents(config, data.org_id, c.policy_id);
-              const blocker = codeUndoBlocker(p, prefix, data.self_id, events);
+              const events = await ign.listIgnorePolicyEvents(config, data.org_id, c.ignore_id);
+              const blocker = codeUndoBlocker(p, data.batch_id, data.self_id, events, data.include_reviewed);
               if (blocker) return { ...base, status: "skipped", detail: blocker };
-              await ign.deleteIgnorePolicy(config, data.org_id, c.policy_id);
-              const left = await ign.getIgnorePolicy(config, data.org_id, c.policy_id);
-              return left ? { ...base, status: "failed", detail: "Snyk accepted the delete, but the policy is still there when read back" } : { ...base, status: "removed" };
+              await ign.deleteIgnorePolicy(config, data.org_id, c.ignore_id);
+              const left = await ign.getIgnorePolicy(config, data.org_id, c.ignore_id);
+              return left ? { ...base, status: "failed", detail: "Snyk accepted the delete, but the ignore is still there when read back" } : { ...base, status: "removed" };
             } catch (err) {
               return { ...base, status: "failed", detail: errMessage(err) };
             }
           },
-          (c) => ({ policy_id: c.policy_id, status: "not_attempted" })
+          (c) => ({ ignore_id: c.ignore_id, status: "not_attempted" })
         );
         return undoSummary(where, data.batch_id, results, stopped, "Retest the affected projects for the findings to show again.");
       },
