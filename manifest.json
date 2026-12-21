@@ -36,7 +36,7 @@
     "snyk_api_token": {
       "type": "string",
       "title": "Snyk API token",
-      "description": "A Snyk API token or service account key with admin access to the orgs or group you'll manage. Create one in Snyk under your account settings, or as a service account.",
+      "description": "A service account access token, or your personal access token. Its role decides what the tools can do: a Group-level service account with the Group Viewer role is read-only. PERMISSIONS.md on GitHub lists what each tool needs.",
       "sensitive": true,
       "required": true
     },

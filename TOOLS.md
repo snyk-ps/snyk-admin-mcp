@@ -2,6 +2,8 @@
 
 Every tool the Snyk Admin MCP server provides, grouped by the section of the [Snyk API reference](https://docs.snyk.io/developer-tools/snyk-api/reference) whose endpoints it calls, in the reference's order. Tools are listed alphabetically within each section. For setup, see the [README](README.md).
 
+For the permissions each tool needs, see [PERMISSIONS.md](PERMISSIONS.md).
+
 ✎ = changes Snyk. These tools preview a plan first and only apply it with the approval token from that preview; see [Changes: dry run, then apply](README.md#changes-dry-run-then-apply).
 
 ## General

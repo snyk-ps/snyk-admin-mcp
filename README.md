@@ -12,11 +12,11 @@ An MCP server for Snyk group admins. Every change goes through a dry run first.
 - **Assets:** search, classify, label, and tag repositories, images, and packages, in both the Asset API and the Inventory API.
 - **Collections:** list, create, and update project collections.
 
-**[TOOLS.md](TOOLS.md) lists every tool, what it does, and the details that matter when you use it.**
+**[TOOLS.md](TOOLS.md) lists every tool, what it does, and the details that matter when you use it. [PERMISSIONS.md](PERMISSIONS.md) lists the permissions each tool needs.**
 
 ## Install
 
-You need a Snyk API token (or service account key) with admin access, and your [region](https://docs.snyk.io/snyk-data-and-governance/regional-hosting-and-data-residency): `us-01` (app.snyk.io, the default), `us-02` (app.us.snyk.io), `eu-01` (app.eu.snyk.io), or `au-01` (app.au.snyk.io).
+You need a Snyk token whose role covers the tools you'll use (a service account is best; see [PERMISSIONS.md](PERMISSIONS.md)), and your [region](https://docs.snyk.io/snyk-data-and-governance/regional-hosting-and-data-residency): `us-01` (app.snyk.io, the default), `us-02` (app.us.snyk.io), `eu-01` (app.eu.snyk.io), or `au-01` (app.au.snyk.io).
 
 ### Claude Desktop
 

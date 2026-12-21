@@ -20,7 +20,7 @@ const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
 
 rmSync(build, { recursive: true, force: true });
 mkdirSync(stage, { recursive: true });
-for (const f of ["dist", "LICENSE", "README.md", "TOOLS.md", "package.json", "package-lock.json"]) {
+for (const f of ["dist", "LICENSE", "README.md", "TOOLS.md", "PERMISSIONS.md", "package.json", "package-lock.json"]) {
   cpSync(path.join(root, f), path.join(stage, f), { recursive: true });
 }
 
