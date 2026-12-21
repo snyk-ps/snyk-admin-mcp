@@ -25,6 +25,7 @@ import { runMutationTool, type ToolResult } from "../mutation.js";
 import { DESTRUCTIVE, READ_ONLY, defineTool } from "./types.js";
 import { formatOrgId, nextPageHint, pageCursors, pageLimitStep10, requireProjectsInOrg } from "./format.js";
 import { renamedArgs } from "./guards.js";
+import { applyInTurn, countBy, errMessage, stopNote } from "./applyInTurn.js";
 
 // --- Limits and markers ---
 
@@ -33,8 +34,6 @@ const MAX_PROJECTS_PER_CALL = 25;
 const MAX_EXPIRY_DAYS = 365;
 const MIN_REASON = 10;
 const MAX_REASON = 5000;
-/** Stop applying after this many failures in a row with the same error: it will almost always repeat. */
-const STOP_AFTER_SAME_FAILURES = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** How far a policy's updated_at may trail its created_at before it counts as edited (timestamps fallback only). */
 const EDIT_SLACK_MS = 60 * 1000;
@@ -174,42 +173,6 @@ export function nonOpenSourceReason(p: rest.ProjectResource): string | null {
   if (CONTAINER_ORIGINS.has(origin)) return `a container image project (origin ${origin})`;
   return null;
 }
-
-/** One item's outcome in an apply: created, removed, skipped, already_removed, failed, or not_attempted. */
-type ItemResult = { status: string; detail?: string } & Record<string, unknown>;
-
-/** Run items one at a time, stopping after STOP_AFTER_SAME_FAILURES failures in a row with the same error. */
-async function applyInTurn<T>(
-  items: T[],
-  run: (item: T) => Promise<ItemResult>,
-  notAttempted: (item: T) => ItemResult
-): Promise<{ results: ItemResult[]; stopped: string | null }> {
-  const results: ItemResult[] = [];
-  let lastError = "";
-  let sameInARow = 0;
-  let stopped: string | null = null;
-  for (const item of items) {
-    if (stopped) {
-      results.push(notAttempted(item));
-      continue;
-    }
-    const r = await run(item);
-    results.push(r);
-    if (r.status === "failed") {
-      const err = (r.detail ?? "").slice(0, 200);
-      sameInARow = err === lastError ? sameInARow + 1 : 1;
-      lastError = err;
-      if (sameInARow >= STOP_AFTER_SAME_FAILURES) stopped = err;
-    } else {
-      sameInARow = 0;
-      lastError = "";
-    }
-  }
-  return { results, stopped };
-}
-
-const errMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
-const countBy = (rs: { status: string }[], status: string) => rs.filter((r) => r.status === status).length;
 
 // --- snyk_list_issues ---
 
@@ -474,10 +437,9 @@ export const createOpenSourceIgnores = defineTool({
         const created = countBy(results, "created");
         const failed = countBy(results, "failed");
         const summary = `Created ${created} of ${data.create.length} Open Source ignore${data.create.length === 1 ? "" : "s"} in ${where} (batch ${data.batch_id})${failed ? `; ${failed} failed` : ""}${countBy(results, "skipped") ? `; ${countBy(results, "skipped")} skipped` : ""}.`;
-        const stopNote = stopped ? `\n\nStopped after ${STOP_AFTER_SAME_FAILURES} failures in a row with the same error; ${countBy(results, "not_attempted")} weren't attempted. Error: ${stopped}` : "";
         const projects = [...new Set(data.create.map((c) => c.project_id))];
         const undo = created ? `\n\nTo undo: snyk_undo_ignore_batch with org_id, batch_id "${data.batch_id}", and project_ids ${JSON.stringify(projects)}.` : "";
-        return `${summary}${stopNote}${undo}\n\nResults:\n${JSON.stringify({ batch_id: data.batch_id, results }, null, 2)}`;
+        return `${summary}${stopNote(results, stopped)}${undo}\n\nResults:\n${JSON.stringify({ batch_id: data.batch_id, results }, null, 2)}`;
       },
     });
   },
@@ -641,9 +603,8 @@ export const createCodeIgnores = defineTool({
         const pending = results.filter((r) => r.status === "created" && r.review === "pending").length;
         const n = data.create.length;
         const summary = `Created ${created} of ${n} Snyk Code ignore${n === 1 ? "" : "s"} in ${where} (batch ${data.batch_id})${failed ? `; ${failed} failed` : ""}${countBy(results, "skipped") ? `; ${countBy(results, "skipped")} skipped` : ""}.${pending ? ` ${pending === created ? (pending === 1 ? "It is" : "All are") : `${pending} ${pending === 1 ? "is" : "are"}`} pending review and ${pending === 1 ? "takes" : "take"} effect once someone approves ${pending === 1 ? "it" : "them"}.` : ""} Retest the affected projects for the ignores to show.`;
-        const stopNote = stopped ? `\n\nStopped after ${STOP_AFTER_SAME_FAILURES} failures in a row with the same error; ${countBy(results, "not_attempted")} weren't attempted. Error: ${stopped}` : "";
         const undo = created ? `\n\nTo undo: snyk_undo_ignore_batch with org_id and batch_id "${data.batch_id}".` : "";
-        return `${summary}${stopNote}${undo}\n\nResults:\n${JSON.stringify({ batch_id: data.batch_id, results }, null, 2)}`;
+        return `${summary}${stopNote(results, stopped)}${undo}\n\nResults:\n${JSON.stringify({ batch_id: data.batch_id, results }, null, 2)}`;
       },
     });
   },
@@ -853,6 +814,5 @@ function undoSummary(where: string, batchId: string, results: { status: string }
     countBy(results, "skipped") ? `${countBy(results, "skipped")} skipped (changed since the dry run)` : "",
     countBy(results, "failed") ? `${countBy(results, "failed")} failed` : "",
   ].filter(Boolean).join("; ");
-  const stopNote = stopped ? `\n\nStopped after ${STOP_AFTER_SAME_FAILURES} failures in a row with the same error; ${countBy(results, "not_attempted")} weren't attempted. Error: ${stopped}` : "";
-  return `Removed ${removed} of ${results.length} ignore${results.length === 1 ? "" : "s"} from batch ${batchId} in ${where}${extra ? `; ${extra}` : ""}.${removed ? ` ${after}` : ""}${stopNote}\n\nResults:\n${JSON.stringify({ batch_id: batchId, results }, null, 2)}`;
+  return `Removed ${removed} of ${results.length} ignore${results.length === 1 ? "" : "s"} from batch ${batchId} in ${where}${extra ? `; ${extra}` : ""}.${removed ? ` ${after}` : ""}${stopNote(results, stopped)}\n\nResults:\n${JSON.stringify({ batch_id: batchId, results }, null, 2)}`;
 }

@@ -16,6 +16,7 @@ import { runMutationTool } from "../mutation.js";
 import { DESTRUCTIVE, READ_ONLY, defineTool } from "./types.js";
 import { formatOrgId, nextPageHint, pageCursors, pageLimitStep10 } from "./format.js";
 import { renamedArgs, sameOrgError } from "./guards.js";
+import { applyInTurn, countBy, errMessage, stopNote, type ItemResult } from "./applyInTurn.js";
 
 const RFC3339 = z.iso.datetime({ offset: true });
 const ignores = (n: number) => `Snyk Code ignore${n === 1 ? "" : "s"}`;
@@ -90,7 +91,20 @@ const CopyCodeIgnoresArgsSchema = z.strictObject({
   approval_token: z.string().optional(),
 }, renamedArgs({ policy_ids: "ignore_ids" }, "2.2.2"));
 
-type Skipped = { id: string; name: string; why: string };
+/** Why an ignore isn't copied; the dry run counts each kind. */
+type SkipKind = "rejected" | "pending" | "expired" | "in_target" | "duplicate";
+const SKIP_LABELS: Record<SkipKind, string> = {
+  in_target: "already covered in the target",
+  pending: "pending review",
+  expired: "expired",
+  rejected: "rejected",
+  duplicate: "a second ignore for the same finding",
+};
+type Skipped = { id: string; name: string; why: string; kind: SkipKind };
+/** How many items a dry run or result lists one by one; the rest are counted, so a large copy stays readable. */
+const LIST_AT_MOST = 25;
+/** How many source IDs the printed plan shows. The approval token holds the whole plan, so this is only for reading. */
+const PLAN_IDS_SHOWN = 50;
 type CopyPlan = {
   source_org_id: string;
   target_org_id: string;
@@ -100,7 +114,7 @@ type CopyPlan = {
 
 export const copyCodeIgnores = defineTool({
   name: "snyk_copy_code_ignores",
-  description: "Copy Snyk Code ignores (consistent ignores) from one org to another, e.g. when a repository is also scanned in another org. Copies every ignore in effect, or just ignore_ids. Skips rejected and expired ignores, pending ones unless include_pending, and findings the target org already has an ignore for. A copy only hides a finding where the target org scans the same repository, and the target org needs consistent ignores turned on. The new ignores are created as this API token's user. Use dry_run=true first, then dry_run=false with approval_token to apply.",
+  description: "Copy Snyk Code ignores (consistent ignores) from one org to another, e.g. when a repository is also scanned in another org. Copies every ignore in effect, or just ignore_ids. Skips rejected and expired ignores, pending ones unless include_pending, and findings the target org already has an ignore for. A copy only hides a finding where the target org scans the same repository, and the target org needs consistent ignores turned on. The new ignores are created as this API token's user. Stops early if the same error repeats; running it again copies only what's missing. Use dry_run=true first, then dry_run=false with approval_token to apply.",
   schema: CopyCodeIgnoresArgsSchema,
   annotations: DESTRUCTIVE,
   handler: async (a, config) => {
@@ -136,15 +150,15 @@ export const copyCodeIgnores = defineTool({
         const planned = new Set<string>();
         for (const p of candidates) {
           const finding = findingOf(p);
-          const skip = (why: string) => skipped.push({ id: p.id, name: p.attributes.name, why });
-          if (p.attributes.review === "rejected") skip("review rejected, so not in effect");
-          else if (p.attributes.review === "pending" && !a.include_pending) skip("pending review (pass include_pending to copy it)");
-          else if (isExpired(p, now)) skip(`expired ${expiresOf(p)}`);
+          const skip = (kind: SkipKind, why: string) => skipped.push({ id: p.id, name: p.attributes.name, why, kind });
+          if (p.attributes.review === "rejected") skip("rejected", "review rejected, so not in effect");
+          else if (p.attributes.review === "pending" && !a.include_pending) skip("pending", "pending review (pass include_pending to copy it)");
+          else if (isExpired(p, now)) skip("expired", `expired ${expiresOf(p)}`);
           else if (targetFindings.has(finding)) {
             const existing = targetFindings.get(finding)!;
-            skip(`target org already has an ignore for this finding (${existing.attributes.name}${existing.attributes.review === "pending" ? ", pending review there" : ""})`);
+            skip("in_target", `target org already has an ignore for this finding (${existing.attributes.name}${existing.attributes.review === "pending" ? ", pending review there" : ""})`);
           }
-          else if (planned.has(finding)) skip("another ignore in this copy already covers this finding");
+          else if (planned.has(finding)) skip("duplicate", "another ignore in this copy already covers this finding");
           else {
             planned.add(finding);
             const { name, action_type, action, conditions_group } = p.attributes;
@@ -155,13 +169,13 @@ export const copyCodeIgnores = defineTool({
       },
       describeDryRun: async (data) => {
         const [from, to] = await Promise.all([formatOrgId(config, data.source_org_id), formatOrgId(config, data.target_org_id)]);
-        const lines = data.create.slice(0, 25).map((c) => {
+        const lines = data.create.slice(0, LIST_AT_MOST).map((c) => {
           const d = c.content.action.data;
           return `- ${c.content.name}: ${d.ignore_type}, ${d.expires ? `expires ${d.expires}` : "never expires"}; finding ${c.content.conditions_group.conditions[0]?.value ?? "?"}${c.pending_in_source ? " (pending review in the source)" : ""}`;
         });
-        const more = data.create.length > 25 ? `\n- …and ${data.create.length - 25} more (all in the plan below)` : "";
+        const more = data.create.length > LIST_AT_MOST ? `\n- …and ${data.create.length - LIST_AT_MOST} more` : "";
         const skipped = data.skipped.length
-          ? `\n\nSkipped (${data.skipped.length}):\n${data.skipped.slice(0, 25).map((s) => `- ${s.name} (${s.id}): ${s.why}`).join("\n")}${data.skipped.length > 25 ? `\n- …and ${data.skipped.length - 25} more` : ""}`
+          ? `\n\nSkipped (${data.skipped.length}${data.skipped.length > LIST_AT_MOST ? `: ${tally(data.skipped)}` : ""}):\n${data.skipped.slice(0, LIST_AT_MOST).map((s) => `- ${s.name} (${s.id}): ${s.why}`).join("\n")}${data.skipped.length > LIST_AT_MOST ? `\n- …and ${data.skipped.length - LIST_AT_MOST} more` : ""}`
           : "";
         const pending = data.create.filter((c) => c.pending_in_source).length;
         const pendingWarning = pending
@@ -170,29 +184,76 @@ export const copyCodeIgnores = defineTool({
         const head = data.create.length
           ? `Dry run – will create ${data.create.length} ${ignores(data.create.length)} in ${to}, copied from ${from} (one request each; not atomic). They will be created as this API token's user, and only hide findings where ${to} scans the same repository. The target org's ignore approval settings may put them in review.`
           : `Dry run – nothing to copy from ${from} to ${to}.`;
-        return `${head}${lines.length ? `\n\n${lines.join("\n")}${more}` : ""}${pendingWarning}${skipped}\n\nPlan:\n${JSON.stringify({ source_org_id: data.source_org_id, target_org_id: data.target_org_id, copy_ignore_ids: data.create.map((c) => c.source_id) }, null, 2)}`;
+        const ids = data.create.map((c) => c.source_id);
+        const plan = {
+          source_org_id: data.source_org_id,
+          target_org_id: data.target_org_id,
+          copy_count: ids.length,
+          copy_ignore_ids: ids.slice(0, PLAN_IDS_SHOWN),
+          ...(ids.length > PLAN_IDS_SHOWN ? { more_ignore_ids: ids.length - PLAN_IDS_SHOWN } : {}),
+        };
+        const planNote = ids.length > PLAN_IDS_SHOWN ? `\n(The first ${PLAN_IDS_SHOWN} IDs are shown; the approval token holds the full plan.)` : "";
+        return `${head}${lines.length ? `\n\n${lines.join("\n")}${more}` : ""}${pendingWarning}${skipped}\n\nPlan:\n${JSON.stringify(plan, null, 2)}${planNote}`;
       },
       apply: async (data) => {
-        const results: { source_id: string; name: string; ok: boolean; new_id?: string; error?: string }[] = [];
-        // One at a time: a failure (e.g. consistent ignores off in the target org) usually
-        // repeats for every ignore, and the per-ignore results say so either way.
-        for (const c of data.create) {
-          try {
-            const created = await rest.createIgnorePolicy(config, data.target_org_id, c.content);
-            results.push({ source_id: c.source_id, name: c.content.name, ok: true, new_id: created.id });
-          } catch (err) {
-            results.push({ source_id: c.source_id, name: c.content.name, ok: false, error: err instanceof Error ? err.message : String(err) });
-          }
-        }
-        const failed = results.filter((r) => !r.ok).length;
+        // One at a time, stopping early when the same error repeats (e.g. consistent ignores off in
+        // the target org, or a token that can't create ignores there): it would fail for every ignore.
+        const { results, stopped } = await applyInTurn(
+          data.create,
+          async (c) => {
+            const base = { source_id: c.source_id, name: c.content.name };
+            try {
+              const created = await rest.createIgnorePolicy(config, data.target_org_id, c.content);
+              return { ...base, status: "created", new_id: created.id };
+            } catch (err) {
+              return { ...base, status: "failed", detail: errMessage(err) };
+            }
+          },
+          (c) => ({ source_id: c.source_id, name: c.content.name, status: "not_attempted" })
+        );
         const to = await formatOrgId(config, data.target_org_id);
-        const summary = results.length === 0
-          ? `Nothing to copy to ${to}.`
-          : failed === 0
-            ? `Created ${results.length} ${ignores(results.length)} in ${to}. Retest the target org's Snyk Code projects for the ignores to show.`
-            : `Created ${results.length - failed} of ${results.length} ${ignores(results.length)} in ${to}; ${failed} failed.`;
-        return `${summary}\n\nResults:\n${JSON.stringify(results, null, 2)}`;
+        return describeCopyResults(results, stopped, to);
       },
     });
   },
 });
+
+/** "650 already covered in the target, 40 pending review": skipped ignores counted by kind, largest first. */
+function tally(skipped: Skipped[]): string {
+  const counts = new Map<SkipKind, number>();
+  for (const s of skipped) counts.set(s.kind, (counts.get(s.kind) ?? 0) + 1);
+  return [...counts].sort((x, y) => y[1] - x[1]).map(([k, n]) => `${n} ${SKIP_LABELS[k]}`).join(", ");
+}
+
+/**
+ * A copy's result, sized for a conversation however many ignores it covered: counts, failures
+ * grouped by error with a few examples each, and the first LIST_AT_MOST created ignores.
+ */
+export function describeCopyResults(results: ItemResult[], stopped: string | null, to: string): string {
+  const created = results.filter((r) => r.status === "created");
+  const failed = results.filter((r) => r.status === "failed");
+  const notAttempted = countBy(results, "not_attempted");
+  const n = results.length;
+  const summary = n === 0
+    ? `Nothing to copy to ${to}.`
+    : created.length === n
+      ? `Created ${n} ${ignores(n)} in ${to}. Retest the target org's Snyk Code projects for the ignores to show.`
+      : `Created ${created.length} of ${n} ${ignores(n)} in ${to}${failed.length ? `; ${failed.length} failed` : ""}${notAttempted ? `; ${notAttempted} not attempted` : ""}.`;
+  const label = (r: ItemResult) => `${r.name} (${r.source_id})`;
+  const byError = new Map<string, ItemResult[]>();
+  for (const r of failed) {
+    const key = (r.detail ?? "unknown error").slice(0, 300);
+    byError.set(key, [...(byError.get(key) ?? []), r]);
+  }
+  const groups = [...byError].sort((x, y) => y[1].length - x[1].length);
+  const failedText = failed.length
+    ? `\n\nFailed (${failed.length}), by error:\n${groups.slice(0, 10).map(([err, rs]) => `- ${rs.length} × ${err}\n  e.g. ${rs.slice(0, 5).map(label).join(", ")}${rs.length > 5 ? `, …and ${rs.length - 5} more` : ""}`).join("\n")}${groups.length > 10 ? `\n- …and ${groups.length - 10} other errors` : ""}`
+    : "";
+  const retry = failed.length || notAttempted
+    ? "\n\nTo retry, run the same copy again once the cause is fixed: the dry run skips ignores the target org already has, so only the missing ones are planned."
+    : "";
+  const createdText = created.length
+    ? `\n\nCreated${created.length > LIST_AT_MOST ? ` (first ${LIST_AT_MOST} of ${created.length})` : ""}:\n${created.slice(0, LIST_AT_MOST).map((r) => `- ${label(r)} → ${r.new_id}`).join("\n")}${created.length > LIST_AT_MOST ? `\n- …and ${created.length - LIST_AT_MOST} more; snyk_list_code_ignores on ${to} lists them` : ""}`
+    : "";
+  return `${summary}${stopNote(results, stopped)}${failedText}${retry}${createdText}`;
+}
